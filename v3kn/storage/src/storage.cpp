@@ -10,6 +10,42 @@
 #include <cctype>
 #include <fstream>
 #include <sstream>
+#include <system_error>
+#include <string_view>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+static bool replace_file(const fs::path &source, const fs::path &destination, std::error_code &error) {
+#ifdef _WIN32
+    if (MoveFileExW(source.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        return true;
+    error = std::error_code(static_cast<int>(GetLastError()), std::system_category());
+    return false;
+#else
+    fs::rename(source, destination, error);
+    return !error;
+#endif
+}
+
+static bool is_ascii_digit(char c) {
+    return c >= '0' && c <= '9';
+}
+
+static bool is_valid_savedata_id(std::string_view id) {
+    return id.size() == 9 && id.starts_with("PCS") && id[3] >= 'A' && id[3] <= 'Z'
+        && std::all_of(id.begin() + 4, id.end(), is_ascii_digit);
+}
+
+static bool is_valid_trophy_id(std::string_view id) {
+    return id.size() == 12 && id.starts_with("NPWR") && id[9] == '_'
+        && std::all_of(id.begin() + 4, id.begin() + 9, is_ascii_digit)
+        && std::all_of(id.begin() + 10, id.end(), is_ascii_digit);
+}
 
 void register_storage_endpoints(httplib::Server &server) {
     server.Get("/v3kn/save_info", handle_get_save_info);
@@ -25,20 +61,24 @@ void register_storage_endpoints(httplib::Server &server) {
 void handle_get_save_info(const httplib::Request &req, httplib::Response &res) {
     std::shared_lock<std::shared_mutex> lifecycle_lock(account_lifecycle_mutex);
 
-    std::string err;
-    const auto account = get_valid_account(req, "save info request", err);
+    const auto account = get_valid_account(req, "save info request");
     if (!account) {
-        res.set_content(err, "text/plain");
+        res.set_content(account.error(), "text/plain");
         return;
     }
 
     const std::string account_id = account->account_id;
     const std::string online_id = account->online_id;
 
-    auto titleid = req.get_param_value("titleid");
+    const auto titleid = req.get_param_value("titleid");
     if (titleid.empty()) {
         log("Missing TitleID on save info request for online ID " + online_id);
         res.set_content("ERR:MissingTitleID", "text/plain");
+        return;
+    }
+    if (!is_valid_savedata_id(titleid)) {
+        log("Invalid TitleID on save info request for online ID " + online_id);
+        res.set_content("ERR:InvalidTitleID", "text/plain");
         return;
     }
 
@@ -67,10 +107,9 @@ void handle_get_save_info(const httplib::Request &req, httplib::Response &res) {
 void handle_get_trophies_info(const httplib::Request &req, httplib::Response &res) {
     std::shared_lock<std::shared_mutex> lifecycle_lock(account_lifecycle_mutex);
 
-    std::string err;
-    const auto account = get_valid_account(req, "trophies info request", err);
+    const auto account = get_valid_account(req, "trophies info request");
     if (!account) {
-        res.set_content(err, "text/plain");
+        res.set_content(account.error(), "text/plain");
         return;
     }
 
@@ -95,10 +134,9 @@ void handle_get_trophies_info(const httplib::Request &req, httplib::Response &re
 void handle_download_file(const httplib::Request &req, httplib::Response &res) {
     std::shared_lock<std::shared_mutex> lifecycle_lock(account_lifecycle_mutex);
 
-    std::string err;
-    const auto account = get_valid_account(req, "file download", err);
+    const auto account = get_valid_account(req, "file download");
     if (!account) {
-        res.set_content(err, "text/plain");
+        res.set_content(account.error(), "text/plain");
         return;
     }
 
@@ -113,24 +151,26 @@ void handle_download_file(const httplib::Request &req, httplib::Response &res) {
     }
 
     const auto id = req.get_param_value("id");
-    bool invalid_id = false;
+    bool invalid_id;
     if (type == "savedata")
-        invalid_id = !id.starts_with("PCS") || (id.size() != 9);
-    else if (type == "trophy")
-        invalid_id = !id.starts_with("NPWR") || (id.size() != 12);
+        invalid_id = !is_valid_savedata_id(id);
+    else
+        invalid_id = !is_valid_trophy_id(id);
 
     if (invalid_id) {
-        log("online_id " + online_id + " try to download with invalid id: " + id);
+        log("online_id " + online_id + " try to download with invalid id");
         res.set_content("ERR:InvalidID", "text/plain");
         return;
     }
 
     auto msg = "online ID: " + online_id + " type: " + type + " id: " + id;
 
-    const auto path = (type == "savedata") ? "savedata.psvimg" : "TROPUSR.DAT";
-    const fs::path file_path{ fs::path("v3kn") / "Users" / online_id / type / id / path };
-
     ResourceReadLock storage_lock("storage:" + online_id);
+    const auto path = (type == "savedata") ? "savedata.psvimg" : "trophydata.psvimg";
+    fs::path file_path{ fs::path("v3kn") / "Users" / online_id / type / id / path };
+    if (type == "trophy" && !fs::exists(file_path))
+        file_path = file_path.parent_path() / "TROPUSR.DAT";
+
     std::ifstream file(file_path, std::ios::binary);
     if (!file.is_open()) {
         log(msg + ", File not found: " + file_path.string());
@@ -205,7 +245,7 @@ static void update_trophies_rarity(const std::string &online_id, const std::stri
 
     auto &players_array = players_obj[npcomm_id];
 
-    if (std::find(players_array.begin(), players_array.end(), online_id) == players_array.end())
+    if (!json_array_contains(players_array, online_id))
         players_array.push_back(online_id);
 
     // Find the <np commid="NPWRxxxxx_00">
@@ -240,7 +280,7 @@ static void update_trophies_rarity(const std::string &online_id, const std::stri
         auto &earned_array = trophies_array[trophy_id];
 
         // This check is not really needed since a player should only be able to unlock a trophy once, but we do it just in case to avoid duplicates
-        if (std::find(earned_array.begin(), earned_array.end(), online_id) == earned_array.end())
+        if (!json_array_contains(earned_array, online_id))
             earned_array.push_back(online_id);
     }
 
@@ -257,10 +297,9 @@ static void update_trophies_rarity(const std::string &online_id, const std::stri
 void handle_upload_file(const httplib::Request &req, httplib::Response &res) {
     std::shared_lock<std::shared_mutex> lifecycle_lock(account_lifecycle_mutex);
 
-    std::string err;
-    const auto account = get_valid_account(req, "file upload", err);
+    const auto account = get_valid_account(req, "file upload");
     if (!account) {
-        res.set_content(err, "text/plain");
+        res.set_content(account.error(), "text/plain");
         return;
     }
 
@@ -275,14 +314,14 @@ void handle_upload_file(const httplib::Request &req, httplib::Response &res) {
     }
 
     const auto id = req.get_param_value("id");
-    bool invalid_id = false;
+    bool invalid_id;
     if (type == "savedata")
-        invalid_id = !id.starts_with("PCS") || (id.size() != 9);
-    else if (type == "trophy")
-        invalid_id = !id.starts_with("NPWR") || (id.size() != 12);
+        invalid_id = !is_valid_savedata_id(id);
+    else
+        invalid_id = !is_valid_trophy_id(id);
 
     if (invalid_id) {
-        log("online ID " + online_id + " try to upload with invalid id: " + id);
+        log("online ID " + online_id + " try to upload with invalid id");
         res.set_content("ERR:InvalidID", "text/plain");
         return;
     }
@@ -299,21 +338,26 @@ void handle_upload_file(const httplib::Request &req, httplib::Response &res) {
     const uint64_t newSize = file.content.size();
 
     const fs::path base_path{ fs::path("v3kn") / "Users" / online_id / type / id };
-    const std::string path = (type == "savedata") ? "savedata.psvimg" : "TROPUSR.DAT";
+    const std::string path = (type == "savedata") ? "savedata.psvimg" : "trophydata.psvimg";
     const fs::path file_path{ base_path / path };
+    fs::path temporary_file_path = file_path;
+    temporary_file_path += ".tmp";
+    const fs::path legacy_file_path{ base_path / "TROPUSR.DAT" };
 
     ResourceLock storage_lock("storage:" + online_id);
     uint64_t oldSize = 0;
     if (fs::exists(file_path))
-        oldSize = fs::file_size(file_path);
+        oldSize += fs::file_size(file_path);
+    const bool has_legacy_file = type == "trophy" && fs::exists(legacy_file_path);
+    const uint64_t legacy_size = has_legacy_file ? fs::file_size(legacy_file_path) : 0;
+    oldSize += legacy_size;
 
     const int64_t delta = (int64_t)newSize - (int64_t)oldSize;
 
     uint64_t new_used = 0;
     {
         std::lock_guard<std::mutex> lock_db(account_mutex);
-        json db = load_users();
-        auto &user = db["users"][account_id];
+        json user = accounts.at(account_id);
 
         uint64_t used = user["quota_used"];
         new_used = used + delta;
@@ -323,16 +367,83 @@ void handle_upload_file(const httplib::Request &req, httplib::Response &res) {
             res.set_content("ERR:QuotaExceeded", "text/plain");
             return;
         }
-
-        user["quota_used"] = new_used;
-        user["last_activity"] = std::time(0);
-        save_users(db);
     }
 
-    fs::create_directories(base_path);
+    const auto fail_upload = [&](const std::string &reason) {
+        std::error_code cleanup_error;
+        fs::remove(temporary_file_path, cleanup_error);
+        if (cleanup_error)
+            log(msg + ", failed to clean temporary archive: " + cleanup_error.message());
+        log(msg + ", " + reason);
+        res.status = 500;
+        res.set_content("ERR:StorageError", "text/plain");
+    };
+
+    std::error_code file_error;
+    fs::create_directories(base_path, file_error);
+    if (file_error) {
+        fail_upload("failed to create storage directory: " + file_error.message());
+        return;
+    }
+
+    file_error.clear();
+    const bool temporary_file_exists = fs::exists(temporary_file_path, file_error);
+    if (file_error) {
+        fail_upload("failed to inspect temporary archive: " + file_error.message());
+        return;
+    }
+    if (temporary_file_exists) {
+        if (is_unsafe_account_path(temporary_file_path) || !fs::is_regular_file(temporary_file_path, file_error)) {
+            fail_upload("temporary archive path is not a regular file");
+            return;
+        }
+        if (file_error || !fs::remove(temporary_file_path, file_error) || file_error) {
+            fail_upload("failed to remove stale temporary archive: " + file_error.message());
+            return;
+        }
+    }
+
+    bool write_succeeded = false;
     {
-        std::ofstream out(file_path, std::ios::binary);
-        out << file.content;
+        std::ofstream out(temporary_file_path, std::ios::binary | std::ios::trunc);
+        if (out) {
+            out.write(file.content.data(), static_cast<std::streamsize>(file.content.size()));
+            out.close();
+            write_succeeded = !out.fail();
+        }
+    }
+    if (!write_succeeded) {
+        fail_upload("failed to write temporary archive");
+        return;
+    }
+
+    file_error.clear();
+    if (!replace_file(temporary_file_path, file_path, file_error)) {
+        fail_upload("failed to replace archive: " + file_error.message());
+        return;
+    }
+
+    bool legacy_removed = true;
+    if (has_legacy_file) {
+        file_error.clear();
+        fs::remove(legacy_file_path, file_error);
+        legacy_removed = !file_error;
+    }
+
+    const uint64_t saved_quota = new_used + (legacy_removed ? 0 : legacy_size);
+    {
+        std::lock_guard<std::mutex> lock_db(account_mutex);
+        json user = accounts.at(account_id);
+        user["quota_used"] = saved_quota;
+        user["last_activity"] = std::time(0);
+        save_account(account_id, user);
+    }
+
+    if (!legacy_removed) {
+        log(msg + ", failed to remove legacy trophy archive: " + file_error.message());
+        res.status = 500;
+        res.set_content("ERR:LegacyFileRemovalFailed", "text/plain");
+        return;
     }
 
     if (req.form.has_field("xml")) {
@@ -345,16 +456,15 @@ void handle_upload_file(const httplib::Request &req, httplib::Response &res) {
     if (type == "trophy")
         update_trophies_rarity(online_id, id);
 
-    log(msg + "\nUploaded file " + file_path.string() + " (" + std::to_string(newSize) + " bytes), quota: " + std::to_string(new_used) + " / " + std::to_string(DEFAULT_QUOTA_TOTAL));
-    res.set_content("OK:" + std::to_string(new_used) + ":" + std::to_string(DEFAULT_QUOTA_TOTAL), "text/plain");
+    log(msg + "\nUploaded file " + file_path.string() + " (" + std::to_string(newSize) + " bytes), quota: " + std::to_string(saved_quota) + " / " + std::to_string(DEFAULT_QUOTA_TOTAL));
+    res.set_content("OK:" + std::to_string(saved_quota) + ":" + std::to_string(DEFAULT_QUOTA_TOTAL), "text/plain");
 }
 
 void handle_check_trophy_conf_data(const httplib::Request &req, httplib::Response &res) {
     std::shared_lock<std::shared_mutex> lifecycle_lock(account_lifecycle_mutex);
-    std::string err;
-    const auto account = get_valid_account(req, "trophy conf data check", err);
+    const auto account = get_valid_account(req, "trophy conf data check");
     if (!account) {
-        res.set_content(err, "text/plain");
+        res.set_content(account.error(), "text/plain");
         return;
     }
 
@@ -375,6 +485,11 @@ void handle_check_trophy_conf_data(const httplib::Request &req, httplib::Respons
     auto response = response_doc.append_child("missing_confs");
     for (pugi::xml_node np_node : doc.child("trophies").children("np")) {
         const std::string commid = np_node.attribute("commid").as_string();
+        if (!is_valid_trophy_id(commid)) {
+            log("Invalid trophy ID in trophies.xml for online ID " + online_id);
+            res.set_content("ERR:InvalidID", "text/plain");
+            return;
+        }
 
         const auto mark_missing = [&](const std::string &reason) {
             response.append_child("npcommid").text().set(commid.c_str());
@@ -469,10 +584,9 @@ static bool is_valid_trophy_conf_filename(const std::string &filename) {
 void handle_upload_trophy_conf_data(const httplib::Request &req, httplib::Response &res) {
     std::shared_lock<std::shared_mutex> lifecycle_lock(account_lifecycle_mutex);
 
-    std::string err;
-    const auto account = get_valid_account(req, "trophy conf data upload", err);
+    const auto account = get_valid_account(req, "trophy conf data upload");
     if (!account) {
-        res.set_content(err, "text/plain");
+        res.set_content(account.error(), "text/plain");
         return;
     }
 
@@ -486,8 +600,8 @@ void handle_upload_trophy_conf_data(const httplib::Request &req, httplib::Respon
     }
 
     const auto id = req.get_param_value("id");
-    if (!id.starts_with("NPWR") || (id.size() != 12)) {
-        log("online ID " + online_id + " try to upload trophy conf data with invalid id: " + id);
+    if (!is_valid_trophy_id(id)) {
+        log("online ID " + online_id + " try to upload trophy conf data with invalid id");
         res.set_content("ERR:InvalidID", "text/plain");
         return;
     }
@@ -516,10 +630,9 @@ void handle_upload_trophy_conf_data(const httplib::Request &req, httplib::Respon
 void handle_check_stitle_info(const httplib::Request &req, httplib::Response &res) {
     std::shared_lock<std::shared_mutex> lifecycle_lock(account_lifecycle_mutex);
 
-    std::string err;
-    const auto account = get_valid_account(req, "stitle info check", err);
+    const auto account = get_valid_account(req, "stitle info check");
     if (!account) {
-        res.set_content(err, "text/plain");
+        res.set_content(account.error(), "text/plain");
         return;
     }
 
@@ -548,10 +661,9 @@ void handle_check_stitle_info(const httplib::Request &req, httplib::Response &re
 void handle_upload_stitle_info(const httplib::Request &req, httplib::Response &res) {
     std::shared_lock<std::shared_mutex> lifecycle_lock(account_lifecycle_mutex);
 
-    std::string err;
-    const auto account = get_valid_account(req, "short title info upload", err);
+    const auto account = get_valid_account(req, "short title info upload");
     if (!account) {
-        res.set_content(err, "text/plain");
+        res.set_content(account.error(), "text/plain");
         return;
     }
 
